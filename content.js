@@ -32,7 +32,7 @@
           box-sizing:border-box;padding:10px 14px;
           background:#fff;color:#1f2328;border:1px solid #1a73e8;border-radius:8px;
           box-shadow:0 6px 24px rgba(0,0,0,.2);font:14px/1.6 system-ui,"Yu Gothic",sans-serif;
-          white-space:pre-wrap;word-break:break-word}
+          white-space:pre-wrap;word-break:break-word;overflow-y:auto;overscroll-behavior:contain;color-scheme:light}
         .err{color:#cf222e}
         .hint{color:#59636e}
         .busy .text::after{content:"▍";animation:b 1s steps(2) infinite}
@@ -40,8 +40,8 @@
         .copy{display:block;margin:8px 0 0 auto;padding:2px 10px;border:1px solid #1a73e8;border-radius:6px;background:none;color:#1a73e8;font:12px/1.5 system-ui;cursor:pointer}
         .copy[hidden]{display:none}
         @media (prefers-color-scheme:dark){.copy{color:#4493f8;border-color:#4493f8}}
-        .close{position:fixed;top:20px;right:24px;border:0;background:none;font:18px/1 system-ui;cursor:pointer;color:#59636e}
-        @media (prefers-color-scheme:dark){.box{background:#1f2328;color:#e6edf3;border-color:#4493f8}}
+        .close{position:fixed;top:20px;right:40px;border:0;background:none;font:18px/1 system-ui;cursor:pointer;color:#59636e}
+        @media (prefers-color-scheme:dark){.box{background:#1f2328;color:#e6edf3;border-color:#4493f8;color-scheme:dark}}
       </style>
       <div class="box" hidden><div class="text"></div><button class="copy" hidden>コピー</button></div>
       <button class="close" hidden aria-label="閉じる">×</button>`;
@@ -82,8 +82,28 @@
 
   // PDF の上では選択位置が分からず、PDF をクリックしてもページに伝わらないので、右上に閉じるボタン付きで出す
   function placeForPdf() {
-    box.style.cssText = "position:fixed;top:12px;right:16px;padding-right:40px";
+    box.style.cssText = "position:fixed;top:12px;right:16px;padding-right:40px;max-height:calc(100vh - 24px)";
     closeBtn.hidden = false;
+  }
+
+  // 選択した文章のすぐ下に出す。下が狭いときは上に出し、どちらも狭いとき(画面いっぱいの選択など)は画面の下端に重ねる。
+  // 訳文がその高さに入りきらないときは、パネルの中でスクロールする
+  function place(rect) {
+    const GAP = 8;
+    const vh = window.innerHeight;
+    const vw = document.documentElement.clientWidth;
+    // パネルが右端で折り返されて細くならないよう、最大幅ぶんの余白を確保して配置する
+    const panelW = Math.min(640, vw - 32);
+    const left = Math.max(window.scrollX + 16, Math.min(rect.left + window.scrollX, window.scrollX + vw - panelW - 16));
+    const bottom = Math.max(rect.bottom, 0), top = Math.min(rect.top, vh);
+    const below = vh - bottom - GAP * 2, above = top - GAP * 2;
+    let y = bottom + GAP, height = below, up = false;
+    if (below < 240 && above > below) { y = top - GAP; height = above; up = true; }
+    if (height < 120) { y = vh - GAP; height = Math.min(vh - GAP * 2, Math.max(120, vh / 2)); up = true; }
+    box.style.left = left + "px";
+    box.style.top = y + window.scrollY + "px";
+    box.style.maxHeight = height + "px";
+    box.style.transform = up ? "translateY(-100%)" : ""; // 訳文が伸びるにつれて、上へ広がる
   }
 
   function hide() {
@@ -134,17 +154,8 @@
     clearTimeout(copyTimer);
     copyBtn.textContent = "コピー";
 
-    if (!rect) {
-      placeForPdf();
-    } else {
-    const top = rect.bottom + window.scrollY + 8;
-    // パネルが右端で折り返されて細くならないよう、最大幅ぶんの余白を確保して配置する
-    const vw = document.documentElement.clientWidth;
-    const panelW = Math.min(640, vw - 32);
-    const left = Math.max(window.scrollX + 16, Math.min(rect.left + window.scrollX, window.scrollX + vw - panelW - 16));
-    box.style.top = top + "px";
-    box.style.left = left + "px";
-    }
+    if (rect) place(rect);
+    else placeForPdf();
 
     if (!alive()) return showMessage(RELOAD_MSG);
     try {
@@ -161,7 +172,7 @@
     }).catch(() => {});
     // しばらく使っていなかったときは、サーバーがモデルを読み込み直すため数秒かかる。待っていることを知らせる
     let gotAny = false;
-    let note = "";
+    const notes = []; // 訳文の後ろに添える知らせ(予備のモデルで翻訳した、長くて途中までなど)
     const hintTimer = setTimeout(() => {
       if (myPort === port && !gotAny) { box.className = "box busy hint"; textEl.textContent = "準備中…(しばらく使っていなかったときは数秒かかります)"; }
     }, 1500);
@@ -180,14 +191,14 @@
         else box.hidden = true;
         return;
       }
-      if (m.note) { note = m.note; return; } // 予備のモデルで翻訳したときの知らせ(訳文の後ろに表示)
+      if (m.note) { notes.push(`(${m.note})`); return; }
       if (m.delta) textEl.textContent += m.delta;
       if (m.error) { box.className = "box err"; textEl.textContent = m.error; }
       if (m.done) {
         box.className = "box";
         translation = textEl.textContent;
         copyBtn.hidden = !translation || !showCopy;
-        if (note) textEl.textContent += "\n\n(" + note + ")";
+        if (notes.length) textEl.textContent += "\n\n" + notes.join("\n");
       }
       // 翻訳が終わったら通信路はもう不要なので閉じる(開いたままだとページ移動時に警告が出る)
       if (m.done || m.error) closePort();
@@ -199,7 +210,7 @@
         if (box && box.classList.contains("busy")) box.className = "box";
       }
     });
-    myPort.postMessage({ text: text.slice(0, 5000), title: document.title, pageLang: document.documentElement.lang || "" });
+    myPort.postMessage({ text: text.slice(0, MAX_CHARS + 1), pdf: !!pdfText, title: document.title, pageLang: document.documentElement.lang || "" });
   }
 
   document.addEventListener("mouseup", async (e) => {

@@ -23,14 +23,14 @@ function show(text, cls) {
 }
 
 const id = new URLSearchParams(location.search).get("id");
-chrome.runtime.sendMessage({ type: "take-result", id }).then((resultText) => {
-  if (!resultText) return show("翻訳する文章がありません。", "hint");
+chrome.runtime.sendMessage({ type: "take-result", id }).then((result) => {
+  if (!result) return show("翻訳する文章がありません。", "hint");
   const port = chrome.runtime.connect({ name: "translate" });
   let started = false;
-  let note = "";
+  const notes = [];
   port.onMessage.addListener((m) => {
     if (m.skip) return show(m.message, "hint");
-    if (m.note) { note = m.note; return; }
+    if (m.note) { notes.push(`(${m.note})`); return; }
     if (m.delta) {
       if (!started) { started = true; show(""); }
       out.textContent += m.delta;
@@ -39,10 +39,10 @@ chrome.runtime.sendMessage({ type: "take-result", id }).then((resultText) => {
     if (m.done) {
       translation = out.textContent;
       copy.hidden = !translation || !showCopy;
-      if (note) out.textContent += "\n\n(" + note + ")";
+      if (notes.length) out.textContent += "\n\n" + notes.join("\n");
     }
   });
-  port.postMessage({ text: resultText, title: "", pageLang: "" });
+  port.postMessage({ text: result.text, pdf: result.pdf, title: "", pageLang: "" });
 }).catch(() => {
   // 拡張機能の更新直後などで、バックグラウンドとつながらないとき
   show("翻訳を開始できませんでした。chrome://extensions でこの拡張機能を再読み込みしてから、もう一度お試しください。", "err");

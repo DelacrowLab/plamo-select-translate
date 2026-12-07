@@ -1,5 +1,8 @@
 // content.js / background.js / options.js で共通の判定
 
+// 一度に翻訳する文字数の上限。超えたことが background.js に分かるよう、送る側は 1 文字だけ多く送る
+const MAX_CHARS = 5000;
+
 // PLaMo 3 Translate の対応言語(よく使うものを先頭に)
 const LANGS = [
   ["ja", "日本語"], ["en", "英語"], ["zh-hans", "中国語(簡体字)"], ["zh-hant", "中国語(繁体字)"],

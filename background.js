@@ -24,7 +24,6 @@ const STOP = ["<|plamo:tag|>", "<|plamo:bos|>"];
 // start-server.ps1 がサーバーに設定する合言葉と同じ値。
 // 外部の Web ページが PC 上のサーバーを勝手に使えないようにするためのもので、秘密の鍵ではない。
 const LOCAL_SERVER_KEY = "plamo-select-translate";
-const MAX_CHARS = 5000;
 
 // API キーは端末間で同期しないよう chrome.storage.local に保存する(ほかの設定は sync)
 async function getSettings() {
@@ -81,7 +80,7 @@ chrome.runtime.onInstalled.addListener((details) => {
 });
 
 chrome.contextMenus.onClicked.addListener((info, tab) => {
-  if (info.menuItemId === "plamo-translate" && tab?.id) sendToTab(tab.id, info.selectionText, info.frameId);
+  if (info.menuItemId === "plamo-translate" && tab?.id) sendToTab(tab.id, info.selectionText, info.frameId, isPdfUrl(info));
 });
 
 chrome.commands.onCommand.addListener(async (cmd) => {
@@ -92,20 +91,25 @@ chrome.commands.onCommand.addListener(async (cmd) => {
 
 // 拡張機能の更新前から開いているタブや PDF ビューアーなど、ページの中に表示できないときは、
 // 右クリックメニューが渡してくれた文章を小さなウィンドウで翻訳する(ショートカットでは文章を受け取れないので何もしない)。
-async function sendToTab(tabId, selectionText, frameId) {
+async function sendToTab(tabId, selectionText, frameId, pdf = false) {
   const message = { type: "translate-selection", selectionText };
   const send = (options) => chrome.tabs.sendMessage(tabId, message, options).catch(() => false);
   // 右クリックされたフレームに頼む。PDF ビューアーの枠には翻訳用スクリプトがいないので、受け持てなければタブ全体に頼む
   const handled = (frameId !== undefined && await send({ frameId })) || await send();
-  if (!handled && selectionText) openResultWindow(selectionText);
+  if (!handled && selectionText) openResultWindow(selectionText, pdf);
+}
+
+// 右クリックされた場所が PDF か(Chrome の PDF ビューアーの枠か、.pdf で終わる URL)
+function isPdfUrl({ pageUrl, frameUrl }) {
+  return [pageUrl, frameUrl].some((u) => /^chrome-extension:\/\/mhjfbmdgcfjbbpaeojofohoefgiehjai\/|^[^?#]+\.pdf(?:[?#]|$)/i.test(u || ""));
 }
 
 // 別ウィンドウに渡す文章は、受け取られるまでメモリにだけ置く
 const pendingResults = new Map();
 
-async function openResultWindow(text) {
+async function openResultWindow(text, pdf) {
   const id = crypto.randomUUID();
-  pendingResults.set(id, text.slice(0, MAX_CHARS));
+  pendingResults.set(id, { text: text.slice(0, MAX_CHARS + 1), pdf });
   try {
     await chrome.windows.create({ url: `result.html?id=${id}`, type: "popup", width: 520, height: 340 });
   } catch (_) {
@@ -115,7 +119,7 @@ async function openResultWindow(text) {
 
 chrome.runtime.onMessage.addListener((m, sender, respond) => {
   if (m.type !== "take-result" || !sender.url?.startsWith(chrome.runtime.getURL("result.html"))) return;
-  respond(pendingResults.get(m.id) || "");
+  respond(pendingResults.get(m.id) || null);
   pendingResults.delete(m.id);
 });
 
@@ -132,6 +136,8 @@ chrome.runtime.onConnect.addListener((port) => {
     if (!msg || typeof msg.text !== "string" || !msg.text.trim()) return;
     msg = {
       text: msg.text.slice(0, MAX_CHARS),
+      cut: msg.text.length > MAX_CHARS,
+      pdf: msg.pdf === true,
       title: typeof msg.title === "string" ? msg.title.slice(0, 200) : "",
       pageLang: typeof msg.pageLang === "string" ? msg.pageLang.slice(0, 20) : ""
     };
@@ -159,6 +165,33 @@ function clean(s) {
     prev = out;
     out = out.replace(/<\|[^<>|\s]{1,40}\|>/g, "");
   } while (out !== prev);
+  return out;
+}
+
+// PDF の文章は 1 行ごとに改行され、行末で単語がハイフンで分かれているので、翻訳の前につなぎ直す。
+// Chrome の PDF ビューアーは、行末のハイフンを U+FFFE などの見えない文字で渡すことや、改行を空白に直して渡すことがある。
+// 見出しや箇条書きまでつながないよう、次の行が小文字で始まるか、行の端まで文字が詰まっているときだけつなぐ。
+function joinPdfLines(text) {
+  const raw = text.replace(/\r\n?/g, "\n");
+  const width = Math.max(...raw.split("\n").map((l) => l.trim().length));
+  const t = raw
+    .replace(/[\u0002\u00AD\uFFFE]\s*/g, "")
+    // 「state-of-(改行)the-art」のように、もともとハイフンでつながる語はハイフンを残す
+    .replace(/(\p{L}-\p{L}+[-‐])\n(?=\p{Ll})/gu, "$1")
+    .replace(/(\p{Ll})[-‐][^\S\n]*\n(?=\p{Ll})/gu, "$1")
+    // 改行が空白に直されているとき。「pre- and post-」のような並列の書き方は除く
+    .replace(/(\p{Ll})[-‐] (?=\p{Ll})(?!(?:and|or|nor|to|und|oder|et|ou|y|o|e)\b)/gu, "$1");
+  const lines = t.split("\n").map((l) => l.trim());
+  let out = lines[0];
+  for (let i = 1; i < lines.length; i++) {
+    const prev = lines[i - 1], next = lines[i];
+    const ended = !prev || !next || /[.!?:;。\uFF01\uFF1F\uFF1A\uFF1B…][)\]"'”’」』]*$/u.test(prev);
+    const bullet = /^(?:[•‣▪●○・*–—-]\s*|\(?\d{1,3}[.)]\s)/u.test(next);
+    const join = !ended && !bullet && (/^\p{Ll}/u.test(next) || prev.length >= width * 0.7);
+    // 日本語・中国語は、行をつなぐところに空白を入れない
+    const cjk = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}、,]$/u.test(prev) && /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(next);
+    out += (!join ? "\n" : cjk ? "" : " ") + next;
+  }
   return out;
 }
 
@@ -228,8 +261,10 @@ const SKIP_MESSAGES = {
   language: "この言語は翻訳しない設定です(設定画面の「翻訳する言語」で変更できます)。"
 };
 
-async function streamTranslate({ text, title, pageLang }, port, signal) {
+async function streamTranslate({ text, title, pageLang, cut, pdf }, port, signal) {
+  if (pdf) text = joinPdfLines(text);
   const s = await getSettings();
+  s.cut = cut;
   s.pageLang = pageLang;
   // 翻訳しない文章なら、サーバーに送らずに理由を知らせる
   const { target, reason } = await decideTarget(text, s, pageLang);
@@ -238,11 +273,17 @@ async function streamTranslate({ text, title, pageLang }, port, signal) {
   try {
     await streamFrom(primary, text, title, s, port, signal, target);
   } catch (e) {
-    // 選んだモデルのサーバーが動いていないときは、もう片方で翻訳し、そのことをパネルに表示する
-    if (fallback && e instanceof TypeError && !port.__gotText) {
+    // 選んだモデルのサーバーが動いていないか準備中のときは、もう片方で翻訳し、そのことをパネルに表示する
+    if (fallback && (e instanceof TypeError || e.loading) && !port.__gotText) {
       const label = (url) => (url === s.longUrl ? "2B" : "0.8B");
-      safePost(port, { note: `${label(primary)} のサーバーに接続できないため、${label(fallback)} で翻訳しました。` });
-      await streamFrom(fallback, text, title, s, port, signal, target);
+      const why = e.loading ? "を準備しているため" : "のサーバーに接続できないため";
+      safePost(port, { note: `${label(primary)} ${why}、${label(fallback)} で翻訳しました。` });
+      try {
+        await streamFrom(fallback, text, title, s, port, signal, target);
+      } catch (e2) {
+        // もう片方につながらなくても、選んだモデルは準備中なので「接続できません」とは言わない
+        throw e.loading && e2 instanceof TypeError && !port.__gotText ? e : e2;
+      }
     } else {
       throw e;
     }
@@ -273,7 +314,9 @@ async function streamFrom(baseUrl, text, title, s, port, signal, target) {
   if (res.status === 401) {
     throw new Error("翻訳サーバーに接続を断られました(401)。サーバーに独自の API キーを設定している場合は、設定画面の「API キー」に同じ値を入力してください。");
   }
-  if (res.status === 503) throw new Error("翻訳サーバーがモデルを準備しています。少し待ってからもう一度お試しください。");
+  if (res.status === 503) {
+    throw Object.assign(new Error("翻訳サーバーがモデルを準備しています。少し待ってからもう一度お試しください。"), { loading: true });
+  }
   if (!res.ok) {
     const body = await res.text().catch(() => "");
     throw new Error(`サーバーエラー ${res.status}: ${body.slice(0, 300)}`);
@@ -282,6 +325,7 @@ async function streamFrom(baseUrl, text, title, s, port, signal, target) {
   const reader = res.body.getReader();
   const dec = new TextDecoder();
   let buf = "";
+  let outputCut = false; // 訳文が max_tokens などの上限に達して途切れた
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
@@ -294,10 +338,14 @@ async function streamFrom(baseUrl, text, title, s, port, signal, target) {
       const data = t.slice(5).trim();
       if (data === "[DONE]") continue;
       try {
-        const piece = JSON.parse(data).choices?.[0]?.text;
+        const choice = JSON.parse(data).choices?.[0];
+        if (choice?.finish_reason === "length") outputCut = true;
+        const piece = choice?.text;
         if (piece) { port.__gotText = true; safePost(port, { delta: piece }); }
       } catch (_) {}
     }
   }
+  if (outputCut) safePost(port, { note: "長いため、途中までしか翻訳できませんでした。続きは分けて選んでください。" });
+  else if (s.cut) safePost(port, { note: `長いため、はじめの ${MAX_CHARS.toLocaleString("ja")} 文字だけを翻訳しました。続きは分けて選んでください。` });
   safePost(port, { done: true });
 }
